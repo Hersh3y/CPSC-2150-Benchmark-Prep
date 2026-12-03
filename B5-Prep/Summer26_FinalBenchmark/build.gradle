@@ -1,0 +1,397 @@
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.api.tasks.wrapper.Wrapper
+
+plugins {
+    id 'java'
+    id 'com.diffplug.spotless' version '8.6.0'
+    id 'checkstyle'
+}
+
+group = 'cpsc2150'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+dependencies {
+    testImplementation platform('org.junit:junit-bom:6.0.0')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+checkstyle {
+    toolVersion = '12.2.0'
+    configFile = file('config/checkstyle/checkstyle.xml')
+
+    ignoreFailures = false
+    maxWarnings = 0
+}
+
+tasks.withType(Checkstyle).configureEach {
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+spotless {
+    java {
+        target 'src/main/**/*.java'
+        googleJavaFormat('1.29.0')
+        removeUnusedImports()
+        trimTrailingWhitespace()
+        endWithNewline()
+    }
+}
+
+/*
+ * IntelliJ should see one conventional production module and one conventional
+ * test module. Independent verification is implemented with isolated compile
+ * tasks below instead of additional source sets, which avoids ambiguous module
+ * contexts in the IDE.
+ */
+sourceSets {
+    main {
+        java.srcDirs = ['src/main/java']
+        resources.srcDirs = ['src/main/resources']
+    }
+    test {
+        java.srcDirs = ['src/test/java']
+        resources.srcDirs = ['src/test/resources']
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(25)
+}
+
+tasks.named('test') {
+    enabled = false
+}
+
+tasks.named('wrapper', Wrapper) {
+    gradleVersion = '9.6.1'
+    distributionType = Wrapper.DistributionType.BIN
+    distributionSha256Sum = '9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14'
+}
+
+final File verificationJar = file('.benchmark/final-benchmark-verification.jar')
+def java25Compiler = javaToolchains.compilerFor {
+    languageVersion = JavaLanguageVersion.of(25)
+}
+def java25Launcher = javaToolchains.launcherFor {
+    languageVersion = JavaLanguageVersion.of(25)
+}
+
+/*
+ * Each phase compiles into its own output directory. These tasks deliberately
+ * do not use separate source sets, so they do not create extra IntelliJ modules.
+ */
+def builderClasses = layout.buildDirectory.dir('verification/classes/builder')
+def strategyClasses = layout.buildDirectory.dir('verification/classes/strategy')
+def observerClasses = layout.buildDirectory.dir('verification/classes/observer')
+def integrationClasses = layout.buildDirectory.dir('verification/classes/integration')
+
+def compileBuilderVerification = tasks.register('compileBuilderVerification', JavaCompile) {
+    group = 'benchmark verification support'
+    description = 'Compiles only the Builder phase.'
+    source = fileTree('src/main/java') {
+        include 'cpsc2150/finalbenchmark/builder/**/*.java'
+    }
+    classpath = configurations.compileClasspath
+    destinationDirectory.set(builderClasses)
+    javaCompiler.set(java25Compiler)
+}
+
+def compileStrategyVerification = tasks.register('compileStrategyVerification', JavaCompile) {
+    group = 'benchmark verification support'
+    description = 'Compiles only the Strategy phase.'
+    source = fileTree('src/main/java') {
+        include 'cpsc2150/finalbenchmark/strategy/**/*.java'
+    }
+    classpath = configurations.compileClasspath
+    destinationDirectory.set(strategyClasses)
+    javaCompiler.set(java25Compiler)
+}
+
+def compileObserverVerification = tasks.register('compileObserverVerification', JavaCompile) {
+    group = 'benchmark verification support'
+    description = 'Compiles only the Observer phase.'
+    source = fileTree('src/main/java') {
+        include 'cpsc2150/finalbenchmark/observer/**/*.java'
+    }
+    classpath = configurations.compileClasspath
+    destinationDirectory.set(observerClasses)
+    javaCompiler.set(java25Compiler)
+}
+
+def compileIntegrationVerification = tasks.register('compileIntegrationVerification', JavaCompile) {
+    group = 'benchmark verification support'
+    description = 'Compiles Integration against the three independently compiled pattern phases.'
+    dependsOn compileBuilderVerification, compileStrategyVerification, compileObserverVerification
+    source = fileTree('src/main/java') {
+        include 'cpsc2150/finalbenchmark/integration/**/*.java'
+    }
+    classpath = configurations.compileClasspath + files(
+            builderClasses,
+            strategyClasses,
+            observerClasses)
+    destinationDirectory.set(integrationClasses)
+    javaCompiler.set(java25Compiler)
+}
+
+def registerPhaseVerification = {
+    String taskName,
+    String phaseName,
+    Object verificationClasspath,
+    Object compileTask ->
+
+    tasks.register(taskName, JavaExec) {
+        group = 'benchmark verification'
+        description = "Runs limited public verification for the ${phaseName} phase."
+        dependsOn compileTask
+        classpath = files(verificationJar) + files(verificationClasspath)
+        mainClass = 'cpsc2150.finalbenchmark.verification.VerificationMain'
+        args phaseName.toLowerCase()
+        javaLauncher = java25Launcher
+    }
+}
+
+registerPhaseVerification(
+        'verifyBuilder',
+        'Builder',
+        builderClasses,
+        compileBuilderVerification)
+registerPhaseVerification(
+        'verifyStrategy',
+        'Strategy',
+        strategyClasses,
+        compileStrategyVerification)
+registerPhaseVerification(
+        'verifyObserver',
+        'Observer',
+        observerClasses,
+        compileObserverVerification)
+registerPhaseVerification(
+        'verifyIntegration',
+        'Integration',
+        files(builderClasses, strategyClasses, observerClasses, integrationClasses),
+        compileIntegrationVerification)
+
+tasks.register('verifyAll') {
+    group = 'benchmark verification'
+    description = 'Attempts every production-phase verification task.'
+    dependsOn 'verifyBuilder', 'verifyStrategy', 'verifyObserver', 'verifyIntegration'
+}
+
+def printTestVerification = { String label, boolean passed, long testCount ->
+    println ''
+    println '--------------------------------------------------'
+    if (passed && testCount > 0) {
+        println "${label.toUpperCase()} TESTS: TESTS PASSED"
+        println 'The suite compiled and passed against the corresponding code in this project.'
+    } else if (testCount == 0) {
+        println "${label.toUpperCase()} TESTS: NO TESTS RAN"
+        println 'The suite compiled, but JUnit did not discover any executable tests.'
+    } else {
+        println "${label.toUpperCase()} TESTS: TESTS FAILED"
+        println 'The suite compiled, but one or more tests failed.'
+    }
+    println 'The autograder separately checks the tests against an instructor reference'
+    println 'implementation and seeded defects. This result is not a grade estimate.'
+    println '--------------------------------------------------'
+}
+
+/*
+ * Student tests also compile into isolated output directories. This allows one
+ * test suite to fail without forcing the other pattern test suites to fail.
+ */
+def builderTestClasses = layout.buildDirectory.dir('verification/test-classes/builder')
+def strategyTestClasses = layout.buildDirectory.dir('verification/test-classes/strategy')
+def observerTestClasses = layout.buildDirectory.dir('verification/test-classes/observer')
+
+def registerStudentTestCompile = {
+    String taskName,
+    String testFile,
+    Object productionClasses,
+    Object productionCompileTask,
+    Object testOutput ->
+
+    tasks.register(taskName, JavaCompile) {
+        group = 'benchmark verification support'
+        description = "Compiles ${testFile}."
+        dependsOn productionCompileTask
+        source = fileTree('src/test/java') {
+            include "cpsc2150/finalbenchmark/testing/${testFile}.java"
+        }
+        classpath = configurations.testCompileClasspath + files(productionClasses)
+        destinationDirectory.set(testOutput)
+        javaCompiler.set(java25Compiler)
+    }
+}
+
+def compileBuilderStudentTests = registerStudentTestCompile(
+        'compileBuilderStudentTests',
+        'TestShipmentBuilder',
+        builderClasses,
+        compileBuilderVerification,
+        builderTestClasses)
+def compileStrategyStudentTests = registerStudentTestCompile(
+        'compileStrategyStudentTests',
+        'TestDeliveryStrategy',
+        strategyClasses,
+        compileStrategyVerification,
+        strategyTestClasses)
+def compileObserverStudentTests = registerStudentTestCompile(
+        'compileObserverStudentTests',
+        'TestShipmentObserver',
+        observerClasses,
+        compileObserverVerification,
+        observerTestClasses)
+
+def registerStudentTestTask = {
+    String taskName,
+    String label,
+    Object testOutput,
+    Object productionClasses,
+    Object testCompileTask ->
+
+    tasks.register(taskName, Test) {
+        group = 'benchmark verification support'
+        description = "Runs the ${label} student test suite."
+        dependsOn testCompileTask
+        testClassesDirs = files(testOutput)
+        classpath = files(testOutput, productionClasses) + configurations.testRuntimeClasspath
+        useJUnitPlatform()
+        javaLauncher = java25Launcher
+        ignoreFailures = true
+        failFast = false
+
+        reports.html.required.set(false)
+        reports.junitXml.required.set(false)
+        testLogging {
+            events = [] as Set
+            showStandardStreams = false
+        }
+
+        String listenerLabel = label
+        def listenerPrinter = printTestVerification
+        addTestListener(new TestListener() {
+            @Override
+            void beforeSuite(TestDescriptor suite) {
+                // No action required.
+            }
+
+            @Override
+            void afterSuite(TestDescriptor suite, TestResult result) {
+                if (suite.parent == null) {
+                    listenerPrinter.call(
+                            listenerLabel,
+                            result.failedTestCount == 0,
+                            result.testCount)
+                }
+            }
+
+            @Override
+            void beforeTest(TestDescriptor testDescriptor) {
+                // No action required.
+            }
+
+            @Override
+            void afterTest(TestDescriptor testDescriptor, TestResult result) {
+                // No action required.
+            }
+        })
+    }
+}
+
+registerStudentTestTask(
+        'runBuilderStudentTests',
+        'Builder',
+        builderTestClasses,
+        builderClasses,
+        compileBuilderStudentTests)
+registerStudentTestTask(
+        'runStrategyStudentTests',
+        'Strategy',
+        strategyTestClasses,
+        strategyClasses,
+        compileStrategyStudentTests)
+registerStudentTestTask(
+        'runObserverStudentTests',
+        'Observer',
+        observerTestClasses,
+        observerClasses,
+        compileObserverStudentTests)
+
+tasks.register('verifyTesting') {
+    group = 'benchmark verification'
+    description = 'Attempts all three student-written pattern test suites.'
+    dependsOn 'runBuilderStudentTests', 'runStrategyStudentTests', 'runObserverStudentTests'
+}
+
+tasks.register('verifyTODOs') {
+    group = 'benchmark verification'
+    description = 'Reports the number of TODO statements remaining in the source code.'
+    doLast {
+        def todoPattern = ~/TODO/
+        int mainCount = 0
+        int testCount = 0
+
+        fileTree('src/main').include('**/*.java').each { file ->
+            file.eachLine { line ->
+                if (line =~ todoPattern) mainCount++
+            }
+        }
+
+        fileTree('src/test').include('**/*.java').each { file ->
+            file.eachLine { line ->
+                if (line =~ todoPattern) testCount++
+            }
+        }
+
+        int total = mainCount + testCount
+
+        println ''
+        println '--------------------------------------------------'
+        println "TODO REMAINING: ${total} (${mainCount} in main, ${testCount} in test)"
+        println '--------------------------------------------------'
+    }
+}
+
+/*
+ * Compilation diagnostics remain visible. These additional banners distinguish
+ * a compile failure from code that compiled but failed behavioral verification.
+ */
+final Map<String, String> compileFailureLabels = [
+        'compileBuilderVerification'  : 'BUILDER VERIFICATION',
+        'compileStrategyVerification' : 'STRATEGY VERIFICATION',
+        'compileObserverVerification' : 'OBSERVER VERIFICATION',
+        'compileIntegrationVerification': 'INTEGRATION VERIFICATION',
+        'compileBuilderStudentTests'   : 'BUILDER TESTS',
+        'compileStrategyStudentTests'  : 'STRATEGY TESTS',
+        'compileObserverStudentTests'  : 'OBSERVER TESTS'
+]
+
+gradle.taskGraph.afterTask { task, state ->
+    if (state.failure != null && compileFailureLabels.containsKey(task.name)) {
+        println ''
+        println '--------------------------------------------------'
+        println "${compileFailureLabels[task.name]}: COULD NOT COMPILE"
+        println 'The relevant code did not compile, so behavioral checks could not run.'
+        println 'Other independent phases can still be attempted with --continue.'
+        println '--------------------------------------------------'
+    }
+}

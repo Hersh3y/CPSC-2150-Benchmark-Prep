@@ -1,0 +1,14 @@
+rootProject.name = 'cpsc2150-final-benchmark'
+
+def continueTaskNames = [
+        'verifyAll',
+        'verifyTesting'
+]
+
+if (gradle.startParameter.taskNames.any { requestedTask ->
+    continueTaskNames.any { taskName ->
+        requestedTask == taskName || requestedTask.endsWith(":${taskName}")
+    }
+}) {
+    gradle.startParameter.continueOnFailure = true
+}
