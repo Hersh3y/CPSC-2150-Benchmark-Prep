@@ -1,0 +1,9 @@
+CAMPUS PRINT SHOP
+Job: P-1042
+Customer: Matthew Re
+Pages: 120
+Delivery: STANDARD
+Printing: $12.00
+Delivery fee: $5.00
+Total: $17.00
+Thank you for printing with us.
